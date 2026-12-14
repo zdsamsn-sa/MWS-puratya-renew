@@ -179,7 +179,7 @@ async def try_api_renew(ctx, items_before):
     return renewed
 
 async def process_all_ui_renewals(page):
-    """遍历页面上的所有续期按钮并点击（不提前退出）"""
+    """循环扫描并点击续期按钮，并处理二次确认弹窗"""
     pat = re.compile(r"renew|延長|续期|更新|extend", re.I)
     exclude = re.compile(r"restart|再起動|重启|start|起動|启动", re.I)
     
@@ -196,23 +196,47 @@ async def process_all_ui_renewals(page):
                 await page.wait_for_timeout(4000)
         except Exception: continue
 
-    candidates = page.locator("button, a, [role='button']")
-    clicked_any = False
-    for j in range(await candidates.count()):
-        btn = candidates.nth(j)
-        try:
-            if not await btn.is_visible(): continue
-            btn_txt = (await btn.inner_text()).strip()
-            if pat.search(btn_txt) and not exclude.search(btn_txt):
-                print(f"    👆 发现续期按钮 [{btn_txt}]")
-                await btn.click(force=True)
-                await page.wait_for_timeout(3000)
-                await safe_handle_turnstile(page)
-                clicked_any = True
-                await page.wait_for_timeout(2000)
-        except Exception as e: 
-            print(f"  [!] 按钮 {j} 点击异常: {e}")
-    return clicked_any
+    # 循环查找续期按钮
+    max_attempts = 5
+    for attempt in range(max_attempts):
+        candidates = page.locator("button, a, [role='button']")
+        clicked_any = False
+        
+        # 倒序遍历，防止 DOM 变动导致索引错乱
+        for j in range(await candidates.count() - 1, -1, -1):
+            btn = candidates.nth(j)
+            try:
+                if not await btn.is_visible(): continue
+                btn_txt = (await btn.inner_text()).strip()
+                
+                if pat.search(btn_txt) and not exclude.search(btn_txt):
+                    print(f"    👆 发现续期按钮 [{btn_txt}]，点击...")
+                    await btn.click(force=True)
+                    await page.wait_for_timeout(2000)
+                    
+                    # 处理验证码
+                    await safe_handle_turnstile(page)
+                    
+                    # 关键修复：处理续期二次确认弹窗
+                    confirm_btn = page.locator(
+                        "[role='dialog'] button:has-text('Renew'), "
+                        "[role='dialog'] button:has-text('確認'), "
+                        "[role='dialog'] button:has-text('确定'), "
+                        "button:has-text('確認'), button:has-text('确定')"
+                    )
+                    if await confirm_btn.count() > 0 and await confirm_btn.first.is_visible():
+                        print("    [*] 检测到二次确认弹窗，点击确认...")
+                        await confirm_btn.first.click(force=True)
+                        await page.wait_for_timeout(3000)
+                    
+                    clicked_any = True
+                    await page.wait_for_timeout(2000)
+                    break # 成功点击一个后，跳出当前 for 循环，重新获取 DOM 后再找
+            except Exception as e: 
+                pass
+        
+        if not clicked_any:
+            break # 找不到可点击的续期按钮，退出外层循环
 
 async def main_async():
     mws_token = os.environ.get("MWS_TOKEN", "").strip()
@@ -269,7 +293,7 @@ async def main_async():
 
                 await safe_handle_turnstile(page)
 
-                # 唤醒离线实例（特别是 Site）
+                # 唤醒离线实例
                 for kind, oid, name, _, st in items_before:
                     if oid is not None and is_offline(st):
                         ep = f"/bots/{oid}/start" if kind == "Bot" else f"/sites/{oid}/start"
@@ -277,7 +301,7 @@ async def main_async():
                             s = await ctx.request.post(API + ep)
                             if s.ok: print(f"  -> [API] 已启动 {kind} [{name}]，等待就绪...")
                         except: pass
-                        await page.wait_for_timeout(10000)  # 唤醒后等待 10 秒，给资源分配留足时间
+                        await page.wait_for_timeout(10000)
 
                 await process_all_ui_renewals(page)
 
@@ -307,7 +331,6 @@ async def main_async():
                 b = int(rem_b) if rem_b is not None else 0
                 a = int(rem_a) if rem_a is not None else 0
                 
-                # 判定是否成功
                 ok = (rem_a is not None) and (a >= 167 or a > b)
                 icon = "🔴 离线" if is_offline(st_a) else "🟢 在线"
                 if is_offline(st_b) and not is_offline(st_a): icon = "🚀 已唤醒"
@@ -315,7 +338,6 @@ async def main_async():
                 if ok:
                     lines.append(f"  · ✅ <b>{kind} {name}</b>：{b}h → <b>{a}h</b> | {icon}")
                 else:
-                    # 核心修改：如果 Site 剩余时间是 0h 且没续上，视为跳过（可能是被冻结或特殊状态），不计入全局失败
                     if kind == "Site" and a == 0 and b == 0:
                         lines.append(f"  · ⏭️ <b>{kind} {name}</b>：未找到可续期状态，已跳过（0h）| {icon}")
                         print(f"[i] {kind} {name} 处于 0h 不可续期状态，已跳过")
